@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-archive"
+version = "0.1.0"
+description = "Plain-text, git-friendly local archiver for claude.ai conversations and artifacts via CDP"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Om Singh" }]
+dependencies = ["websockets>=12"]
+
+[project.urls]
+Homepage = "https://github.com/omsingh02/claude-archive"
+Repository = "https://github.com/omsingh02/claude-archive"
+
+[project.scripts]
+claude-archive = "claude_archive.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
