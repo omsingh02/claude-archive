@@ -93,3 +93,42 @@ class ClaudeArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             media.safe_target(arch, "../../escape")
         self.assertEqual(media.rel_path("/mnt/user-data/outputs/../../etc/passwd", "/mnt/user-data/outputs/"), "etc/passwd")
+
+    def test_code_session_render_and_file_extraction(self) -> None:
+        conv = {
+            "uuid": "cccccccc-1111-2222-3333-444444444444",
+            "name": "Code session test",
+            "created_at": "2026-12-18T03:20:00Z",
+            "updated_at": "2026-12-18T03:31:57Z",
+            "chat_messages": [
+                {"uuid": "m0", "sender": "assistant", "content": [{"type": "tool_use", "name": "prepare_session", "input": {}}]},
+                {"uuid": "m1", "parent_message_uuid": "m0", "sender": "human", "text": "go"},
+            ],
+            "code_session": {
+                "session": {"id": "cse_1", "worker_status": "idle"},
+                "events": [
+                    {"sequence_num": "2", "created_at": "2026-12-18T03:20:03Z", "payload": {"type": "user", "message": {"content": [{"type": "text", "text": "<system-reminder>tz</system-reminder>"}, {"type": "text", "text": "go"}]}}},
+                    {"sequence_num": "5", "created_at": "2026-12-18T03:20:10Z", "payload": {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {"file_path": "/home/claude/work/shims/minreq/src/lib.rs", "content": "pub fn get() {}\n"}}]}}},
+                    {"sequence_num": "6", "created_at": "2026-12-18T03:20:11Z", "payload": {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}},
+                    {"sequence_num": "7", "created_at": "2026-12-18T03:20:12Z", "payload": {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/home/claude/work/shims/minreq/src/lib.rs", "old_string": "get()", "new_string": "get() -> i32"}}]}}},
+                    {"sequence_num": "9", "created_at": "2026-12-18T03:20:15Z", "payload": {"type": "result", "is_error": True, "result": "rate limit"}},
+                ],
+            },
+        }
+        self.assertTrue(media.has_prepare_session(conv))
+        chat = render.build_chat("k", conv, all_branches=False)
+        self.assertIsNotNone(chat)
+        self.assertIn("code session", chat.branch)
+        self.assertNotIn("<system-reminder>", chat.markdown)
+        self.assertIn("```rs\npub fn get() {}\n```", chat.markdown)
+        self.assertIn("session error: rate limit", chat.markdown)
+
+        plan = media.plan_chat(conv)
+        self.assertEqual(plan["files"], [("files/home/claude/work/shims/minreq/src/lib.rs", "pub fn get() -> i32 {}\n")])
+
+        arch = self.tmp / "cs"
+        (arch / "raw").mkdir(parents=True)
+        (arch / "raw/legacy.json").write_text(json.dumps({"chat_messages": [{"content": [{"type": "tool_use", "name": "prepare_session"}]}]}), encoding="utf-8")
+        self.assertFalse(media.has_server_copy(arch, {"raw": "raw/legacy.json"}))
+        (arch / "raw/full.json").write_text(json.dumps(conv), encoding="utf-8")
+        self.assertTrue(media.has_server_copy(arch, {"raw": "raw/full.json"}))

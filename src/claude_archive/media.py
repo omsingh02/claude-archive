@@ -39,6 +39,25 @@ SERVER_GET_JS = """(async () => {
   return JSON.stringify({status: r.status, retry: r.headers.get('retry-after'),
                          text: r.ok ? await r.text() : null});
 })()"""
+CODE_SESSIONS_JS = """(async () => {
+  const u = `/v1/code/sessions?tags=${encodeURIComponent('bard-conversation:' + __UUID__)}`;
+  const r = await fetch(u, {
+    credentials: 'same-origin',
+    headers: {'anthropic-version': '2023-06-01', 'x-organization-uuid': __ORG__},
+  });
+  return JSON.stringify({status: r.status, retry: r.headers.get('retry-after'),
+                         text: r.ok ? await r.text() : null});
+})()"""
+CODE_EVENTS_JS = """(async () => {
+  const after = __AFTER__ ? `&after_id=${encodeURIComponent(__AFTER__)}` : '';
+  const u = `/v1/code/sessions/${__SID__}/events?limit=200${after}`;
+  const r = await fetch(u, {
+    credentials: 'same-origin',
+    headers: {'anthropic-version': '2023-06-01', 'x-organization-uuid': __ORG__},
+  });
+  return JSON.stringify({status: r.status, retry: r.headers.get('retry-after'),
+                         text: r.ok ? await r.text() : null});
+})()"""
 FILE_GET_JS = """(async () => {
   const r = await fetch(__URL__, {credentials: 'same-origin'});
   if (!r.ok) return JSON.stringify({status: r.status, retry: r.headers.get('retry-after')});
@@ -79,8 +98,21 @@ def safe_target(base_dir: Path, rel: str) -> Path:
     return target
 
 
+def _apply_file_tool(files: dict[str, str], block: dict) -> None:
+    name, inp = block.get("name"), block.get("input") or {}
+    fp = inp.get("file_path")
+    if not isinstance(fp, str) or not fp:
+        return
+    if name == "Write" and isinstance(inp.get("content"), str):
+        files[fp] = inp["content"]
+    elif name == "Edit" and fp in files:
+        old, new = inp.get("old_string"), inp.get("new_string")
+        if isinstance(old, str) and isinstance(new, str):
+            files[fp] = files[fp].replace(old, new) if inp.get("replace_all") else files[fp].replace(old, new, 1)
+
+
 def plan_chat(conv: dict) -> dict:
-    jobs, widgets, attachments, links = {}, [], [], set()
+    jobs, widgets, attachments, links, files = {}, [], [], set(), {}
     for mi, m in enumerate(conv.get("chat_messages") or []):
         for f in (m.get("files") or []) + (m.get("files_v2") or []):
             u8, name, kind = str(f.get("file_uuid"))[:8], f.get("file_name") or "unnamed", f.get("file_kind")
@@ -114,14 +146,96 @@ def plan_chat(conv: dict) -> dict:
                     jobs.setdefault(f"outputs/{rel_path(inp['path'], '/mnt/user-data/outputs/')}", ("wiggle", inp["path"]))
                 elif name == "visualize:show_widget" and isinstance(inp.get("widget_code"), str):
                     widgets.append((f"widgets/{mi:03d}_{clean(inp.get('title') or 'widget')}.html", inp["widget_code"]))
+                elif not isinstance(conv.get("code_session"), dict):
+                    _apply_file_tool(files, b)
             text = json.dumps(b, ensure_ascii=False)
             links.update(re.findall(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9-]+", text))
-    return {"jobs": jobs, "widgets": widgets, "attachments": attachments, "links": sorted(links)}
+    code_sess = conv.get("code_session")
+    if isinstance(code_sess, dict):
+        events = sorted(code_sess.get("events") or [], key=lambda e: int(e.get("sequence_num") or 0))
+        for ev in events:
+            payload = ev.get("payload") or {}
+            msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+            for b in msg.get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    _apply_file_tool(files, b)
+                links.update(re.findall(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9-]+", json.dumps(b, ensure_ascii=False)))
+    extracted_files = [(f"files/{rel_path(fp, '/')}", body) for fp, body in sorted(files.items())]
+    return {"jobs": jobs, "widgets": widgets, "attachments": attachments, "files": extracted_files, "links": sorted(links)}
+
+
+def has_prepare_session(conv: dict) -> bool:
+    return any(
+        isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "prepare_session"
+        for m in (conv.get("chat_messages") or [])
+        for b in (m.get("content") or [])
+    )
 
 
 def has_server_copy(root: Path, entry: dict) -> bool:
     text = read_text(root / str(entry.get("raw", "")))
-    return text is not None and '"chat_messages"' in text
+    if text is None or '"chat_messages"' not in text:
+        return False
+    if '"prepare_session"' in text and '"code_session"' not in text:
+        return False
+    if '"code_session"' in text:
+        try:
+            sess = (json.loads(text).get("code_session") or {}).get("session") or {}
+            if sess.get("worker_status") not in (None, "idle"):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+async def _fetch_json(session: PageSession, js: str, label: str) -> tuple[Any, str | None]:
+    for attempt in range(1, REQUEST_TRIES + 1):
+        try:
+            res = await session.call_json(js)
+        except RETRYABLE as err:
+            res = {"status": 0, "text": None, "retry": None}
+            print(f"    {label}: {err}", flush=True)
+            await session.reconnect()
+        if res["status"] == 200:
+            try:
+                return json.loads(res["text"]), None
+            except (TypeError, ValueError) as err:
+                return None, f"invalid JSON ({err})"
+        if res["status"] in (401, 403, 404):
+            return None, f"HTTP {res['status']}"
+        wait = float(res.get("retry") or 2**attempt)
+        await asyncio.sleep(wait)
+    return None, f"gave up after {REQUEST_TRIES} tries"
+
+
+async def fetch_code_session(session: PageSession, org: str, conv_uuid: str) -> dict | None:
+    js = CODE_SESSIONS_JS.replace("__ORG__", json.dumps(org)).replace("__UUID__", json.dumps(conv_uuid))
+    listing, _ = await _fetch_json(session, js, f"{conv_uuid[:8]} code")
+    if not isinstance(listing, dict):
+        return None
+    sessions = [s for s in (listing.get("data") or []) if isinstance(s, dict) and s.get("id")]
+    if not sessions:
+        return None
+    sessions.sort(key=lambda s: str(s.get("created_at") or ""))
+    sess = sessions[-1]
+    events: list[dict] = []
+    after: str | None = None
+    for _ in range(200):
+        ev_js = (
+            CODE_EVENTS_JS.replace("__ORG__", json.dumps(org))
+            .replace("__SID__", json.dumps(sess["id"]))
+            .replace("__AFTER__", json.dumps(after or ""))
+        )
+        page_data, _ = await _fetch_json(session, ev_js, f"{conv_uuid[:8]} events")
+        if not isinstance(page_data, dict):
+            break
+        batch = [e for e in (page_data.get("data") or []) if isinstance(e, dict)]
+        events.extend(batch)
+        if not page_data.get("has_more") or not page_data.get("last_id") or not batch:
+            break
+        after = str(page_data["last_id"])
+    events.sort(key=lambda e: int(e.get("sequence_num") or 0))
+    return {"session": sess, "events": events}
 
 
 async def fetch_server_chats(
@@ -149,26 +263,15 @@ async def fetch_server_chats(
         print(f"    server lists {len(remote)} chats; {len(todo)} new or changed", flush=True)
         for i, uuid in enumerate(todo, 1):
             js = SERVER_GET_JS.replace("__ORG__", json.dumps(org)).replace("__UUID__", json.dumps(uuid))
-            for attempt in range(1, REQUEST_TRIES + 1):
-                try:
-                    res = await session.call_json(js)
-                except RETRYABLE as err:
-                    res = {"status": 0, "text": None, "retry": None}
-                    print(f"    {uuid[:8]}: {err}", flush=True)
-                    await session.reconnect()
-                if res["status"] == 200:
-                    try:
-                        records.append((uuid, json.loads(res["text"])))
-                    except (TypeError, ValueError) as err:
-                        failed.append(f"{uuid}: invalid JSON ({err})")
-                    break
-                if res["status"] in (401, 403, 404):
-                    failed.append(f"{uuid}: HTTP {res['status']}")
-                    break
-                wait = float(res.get("retry") or 2**attempt)
-                await asyncio.sleep(wait)
+            conv, err = await _fetch_json(session, js, uuid[:8])
+            if err:
+                failed.append(f"{uuid}: {err}")
             else:
-                failed.append(f"{uuid}: gave up after {REQUEST_TRIES} tries")
+                if isinstance(conv, dict) and has_prepare_session(conv):
+                    code_sess = await fetch_code_session(session, org, uuid)
+                    if code_sess is not None:
+                        conv["code_session"] = code_sess
+                records.append((uuid, conv))
             if i % 20 == 0:
                 print(f"    fetched {i}/{len(todo)}", flush=True)
             await asyncio.sleep(SERVER_DELAY)
@@ -228,7 +331,7 @@ async def download_media(
     ]
 
     for cu, p in plans.items():
-        for rel, text in p["widgets"] + p["attachments"]:
+        for rel, text in p["widgets"] + p["attachments"] + p.get("files", []):
             target = safe_target(art / cu, rel)
             write_if_changed(target, text)
 
@@ -279,7 +382,8 @@ async def download_media(
     lines = ["# Artifacts", ""]
     for cu, p in sorted(plans.items(), key=lambda kv: str(index.get(kv[0], {}).get("updated_at", "")), reverse=True):
         entries = [(sub, manifest.get(f"{cu}/{sub}", {})) for sub in p["jobs"]]
-        if not (entries or p["widgets"] or p["attachments"] or p["links"]):
+        extracted = p["widgets"] + p["attachments"] + p.get("files", [])
+        if not (entries or extracted or p["links"]):
             continue
         meta = index.get(cu, {})
         lines += [f"## {meta.get('title', cu)}", "", f"Chat: [{Path(meta.get('md', '')).name}](../{meta.get('md', '')})", ""]
@@ -288,7 +392,7 @@ async def download_media(
                 lines.append(f"- [{sub}]({url_quote(cu + '/' + e['file'].split('/', 1)[1])}) ({e['bytes']} bytes)")
             else:
                 lines.append(f"- {sub} — unavailable ({e.get('status', 'not fetched')})")
-        lines += [f"- [{rel}]({url_quote(cu + '/' + rel)}) (extracted)" for rel, _ in p["widgets"] + p["attachments"]]
+        lines += [f"- [{rel}]({url_quote(cu + '/' + rel)}) (extracted)" for rel, _ in extracted]
         lines += [f"- {u}" for u in p["links"]]
         lines.append("")
     write_if_changed(art / "INDEX.md", "\n".join(lines) + "\n")

@@ -60,7 +60,62 @@ def find_conversation(obj: Any, depth: int = 0) -> dict | None:
     return None
 
 
+def code_session_messages(conv: dict) -> tuple[list[dict], int]:
+    code_sess = conv.get("code_session")
+    if not isinstance(code_sess, dict):
+        return [], 0
+    events = sorted(as_list(code_sess.get("events")), key=lambda e: int(e.get("sequence_num") or 0) if isinstance(e, dict) else 0)
+    msgs: list[dict] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        payload = ev.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        when = str(ev.get("created_at") or "")
+        if kind == "user":
+            msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+            blocks = as_list(msg.get("content"))
+            if blocks and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                if not msgs or msgs[-1]["sender"] != "assistant":
+                    msgs.append({"sender": "assistant", "created_at": when, "content": []})
+                msgs[-1]["content"].extend(blocks)
+            else:
+                kept = [
+                    b for b in blocks
+                    if not (isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").lstrip().startswith("<system-reminder>"))
+                ]
+                content = kept if kept else blocks
+                if content or isinstance(msg.get("content"), str):
+                    msgs.append({
+                        "sender": "human",
+                        "created_at": when,
+                        "content": content if isinstance(msg.get("content"), list) else [],
+                        "text": msg.get("content") if isinstance(msg.get("content"), str) else "",
+                        "files": as_list(payload.get("file_attachments")),
+                    })
+        elif kind == "assistant":
+            msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+            blocks = as_list(msg.get("content"))
+            if blocks:
+                if not msgs or msgs[-1]["sender"] != "assistant":
+                    msgs.append({"sender": "assistant", "created_at": when, "content": []})
+                msgs[-1]["content"].extend(blocks)
+        elif kind == "result" and payload.get("is_error"):
+            err_text = str(payload.get("result") or "").strip()
+            if err_text:
+                if not msgs or msgs[-1]["sender"] != "assistant":
+                    msgs.append({"sender": "assistant", "created_at": when, "content": []})
+                if not any(isinstance(b, dict) and b.get("type") == "text" and err_text in str(b.get("text") or "") for b in msgs[-1]["content"]):
+                    msgs[-1]["content"].append({"type": "text", "text": f"*(session error: {err_text})*"})
+    return msgs, len(events)
+
+
 def select_messages(conv: dict, all_branches: bool) -> tuple[list[dict], str]:
+    cs_msgs, ev_count = code_session_messages(conv)
+    if cs_msgs:
+        return cs_msgs, f"code session, {len(cs_msgs)} messages ({ev_count} events)"
     raw_msgs = conv.get("chat_messages") if isinstance(conv.get("chat_messages"), list) else conv.get("messages")
     stored = [m for m in (raw_msgs or []) if isinstance(m, dict)]
     if all_branches or not stored:
@@ -113,11 +168,19 @@ def render_tool_use(block: dict) -> list[str]:
     inp = block["input"] if isinstance(block.get("input"), dict) else {}
     desc = " ".join(str(inp.get("description") or "").split())
     out = [f"**Tool call:** `{name}`" + (f" — {desc}" if desc else ""), ""]
-    if isinstance(inp.get("file_text"), str):
-        path = str(inp.get("path") or "")
+    if isinstance(inp.get("file_text"), str) or (isinstance(inp.get("content"), str) and isinstance(inp.get("file_path"), str)):
+        path = str(inp.get("path") or inp.get("file_path") or "")
+        body = inp["file_text"] if isinstance(inp.get("file_text"), str) else inp["content"]
         if path:
             out += [f"`{path}`", ""]
-        out += fence(inp["file_text"], Path(path).suffix.lstrip(".") if path else "")
+        out += fence(body, Path(path).suffix.lstrip(".") if path else "")
+    elif isinstance(inp.get("new_string"), str) and isinstance(inp.get("file_path"), str):
+        path = str(inp["file_path"])
+        lang = Path(path).suffix.lstrip(".")
+        out += [f"`{path}`", ""]
+        if isinstance(inp.get("old_string"), str):
+            out += fence(inp["old_string"], lang) + [""]
+        out += fence(inp["new_string"], lang)
     elif isinstance(inp.get("command"), str):
         out += fence(inp["command"], "bash")
     else:
